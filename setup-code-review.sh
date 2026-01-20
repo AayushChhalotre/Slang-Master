@@ -14,14 +14,14 @@ npm install --save-dev prettier
 cd ..
 
 # Create .flake8 if it doesn't exist
-if [ ! -f .flake8 ]; then
+if [[ ! -f .flake8 ]]; then
     echo "✅ .flake8 already exists"
 else
     echo "📝 .flake8 will be created (already in repo)"
 fi
 
 # Verify GitHub Actions workflows
-if [ -d .github/workflows ]; then
+if [[ -d .github/workflows ]]; then
     echo "✅ GitHub Actions workflows directory exists"
     ls -la .github/workflows/
 else
@@ -29,7 +29,7 @@ else
 fi
 
 # Verify Dependabot config
-if [ -f .github/dependabot.yml ]; then
+if [[ -f .github/dependabot.yml ]]; then
     echo "✅ Dependabot configuration exists"
 else
     echo "⚠️  Dependabot configuration not found"

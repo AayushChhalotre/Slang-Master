@@ -44,6 +44,9 @@ content_filter = PG13ContentFilter()
 # Security
 security = HTTPBearer(auto_error=False)
 
+# Constants
+AUTH_REQUIRED_MSG = "Authentication required"
+
 def hash_password(password: str) -> str:
     """Simple password hashing (use bcrypt in production)"""
     return hashlib.sha256(password.encode()).hexdigest()
@@ -344,7 +347,7 @@ async def login_user(data: dict):
 async def get_user_favorites(user_id: Optional[int] = Depends(verify_token)):
     """Get user's favorite slang terms and songs"""
     if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
     
     try:
         cursor = db.conn.cursor()
@@ -377,7 +380,7 @@ async def get_user_favorites(user_id: Optional[int] = Depends(verify_token)):
 async def add_slang_favorite(term_id: int, user_id: Optional[int] = Depends(verify_token)):
     """Add slang term to favorites"""
     if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
     
     try:
         cursor = db.conn.cursor()
@@ -397,7 +400,7 @@ async def add_slang_favorite(term_id: int, user_id: Optional[int] = Depends(veri
 async def remove_slang_favorite(term_id: int, user_id: Optional[int] = Depends(verify_token)):
     """Remove slang term from favorites"""
     if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
     
     try:
         cursor = db.conn.cursor()
@@ -418,7 +421,7 @@ async def remove_slang_favorite(term_id: int, user_id: Optional[int] = Depends(v
 async def subscribe_premium(data: dict, user_id: Optional[int] = Depends(verify_token)):
     """Subscribe user to premium (placeholder - integrate Stripe in production)"""
     if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
     
     # In production, integrate with Stripe here
     # For MVP, we'll just update the database

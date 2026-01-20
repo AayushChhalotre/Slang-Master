@@ -95,6 +95,28 @@ class PG13ContentFilter:
         text_lower = text.lower()
         return any(word in text_lower for word in promotional_words)
     
+    def _check_word_for_slurs(self, word: str) -> Tuple[bool, str]:
+        """Check if word contains racial slurs"""
+        if not word:
+            return True, ""
+        word_lower = word.lower()
+        racial_slurs = ['nigger', 'nigga', 'n****']
+        if any(slur in word_lower for slur in racial_slurs):
+            return False, "Contains racial slur"
+        return True, ""
+    
+    def _check_example_content(self, example: str) -> Tuple[bool, str]:
+        """Check if example contains extreme content"""
+        if not example:
+            return True, ""
+        if not self.check_extreme_content(example):
+            return True, ""
+        # Examples can be more lenient if it's song lyrics context
+        example_lower = example.lower()
+        if 'song' in example_lower or 'lyric' in example_lower:
+            return True, ""
+        return False, "Example contains extreme content"
+    
     def filter_term(self, term: Dict) -> Tuple[bool, str]:
         """
         Filter a slang term. Returns (is_allowed, reason)
@@ -105,27 +127,20 @@ class PG13ContentFilter:
         Returns:
             Tuple of (is_allowed: bool, reason: str)
         """
-        # Check word itself (some words might be inherently inappropriate)
-        if term.get('word'):
-            word_lower = term['word'].lower()
-            # Filter racial slurs regardless of context
-            if any(slur in word_lower for slur in ['nigger', 'nigga', 'n****']):
-                return False, "Contains racial slur"
+        # Check word for racial slurs
+        is_allowed, reason = self._check_word_for_slurs(term.get('word', ''))
+        if not is_allowed:
+            return False, reason
         
         # Check definition
         definition = term.get('definition', '')
-        if definition:
-            if self.check_extreme_content(definition):
-                return False, "Definition contains extreme content"
+        if definition and self.check_extreme_content(definition):
+            return False, "Definition contains extreme content"
         
         # Check example
-        example = term.get('example', '')
-        if example:
-            if self.check_extreme_content(example):
-                # Examples can be more lenient if it's song lyrics context
-                if 'song' not in example.lower() and 'lyric' not in example.lower():
-                    if self.check_extreme_content(example):
-                        return False, "Example contains extreme content"
+        is_allowed, reason = self._check_example_content(term.get('example', ''))
+        if not is_allowed:
+            return False, reason
         
         return True, "Passed filtering"
     

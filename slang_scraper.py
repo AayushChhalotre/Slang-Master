@@ -2,13 +2,16 @@ import requests
 from bs4 import BeautifulSoup
 import time
 import json
-from typing import List, Dict
+from typing import List, Dict, Optional
 import random
 import logging
 from content_filter import filter_slang_terms
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# Constants
+HTML_PARSER = 'html.parser'
 
 class SlangScraper:
     def __init__(self, enable_filtering: bool = True):
@@ -39,34 +42,41 @@ class SlangScraper:
                 else:
                     raise
 
+    def _extract_term_from_div(self, term_div) -> Optional[Dict]:
+        """Extract a single term from a definition div"""
+        try:
+            word_elem = term_div.find('a', class_='word')
+            meaning_elem = term_div.find('div', class_='meaning')
+            example_elem = term_div.find('div', class_='example')
+            author_elem = term_div.find('a', class_='author')
+            contributor_elem = term_div.find('div', class_='contributor')
+
+            term = {
+                'word': word_elem.text.strip() if word_elem else '',
+                'definition': meaning_elem.text.strip() if meaning_elem else '',
+                'example': example_elem.text.strip() if example_elem else '',
+                'author': author_elem.text.strip() if author_elem else '',
+                'date': contributor_elem.text.strip() if contributor_elem else ''
+            }
+
+            if term['word'] and term['definition']:
+                logging.info(f"Successfully extracted term: {term['word']}")
+                return term
+            return None
+        except Exception as e:
+            logging.error(f"Error extracting term: {str(e)}")
+            return None
+    
     def extract_slang_terms(self, html_content: str) -> List[Dict]:
         """Extract slang terms and their definitions from the page"""
-        soup = BeautifulSoup(html_content, 'html.parser')
+        soup = BeautifulSoup(html_content, HTML_PARSER)
         terms = []
         
         # Updated selectors based on current Urban Dictionary structure
         for term_div in soup.find_all('div', class_='definition'):
-            try:
-                word_elem = term_div.find('a', class_='word')
-                meaning_elem = term_div.find('div', class_='meaning')
-                example_elem = term_div.find('div', class_='example')
-                author_elem = term_div.find('a', class_='author')
-                contributor_elem = term_div.find('div', class_='contributor')
-
-                term = {
-                    'word': word_elem.text.strip() if word_elem else '',
-                    'definition': meaning_elem.text.strip() if meaning_elem else '',
-                    'example': example_elem.text.strip() if example_elem else '',
-                    'author': author_elem.text.strip() if author_elem else '',
-                    'date': contributor_elem.text.strip() if contributor_elem else ''
-                }
-
-                if term['word'] and term['definition']:
-                    terms.append(term)
-                    logging.info(f"Successfully extracted term: {term['word']}")
-            except Exception as e:
-                logging.error(f"Error extracting term: {str(e)}")
-                continue
+            term = self._extract_term_from_div(term_div)
+            if term:
+                terms.append(term)
         
         return terms
 

@@ -15,6 +15,9 @@ from urllib.parse import urljoin, quote
 
 logger = logging.getLogger(__name__)
 
+# Constants
+HTML_PARSER = 'html.parser'
+
 
 class GeniusScraper:
     """Scraper for Genius.com lyrics and annotations"""
@@ -39,7 +42,7 @@ class GeniusScraper:
             response = self.session.get(search_url, params=params, timeout=10)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.text, HTML_PARSER)
             results = []
             
             # Find song results in search page
@@ -72,7 +75,7 @@ class GeniusScraper:
             response = self.session.get(song_url, timeout=10)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.text, HTML_PARSER)
             
             # Extract song metadata
             title = soup.find('h1', class_='SongHeader__Title-sc-1b7aqpg-7')
@@ -155,7 +158,7 @@ class GeniusScraper:
             response = self.session.get(charts_url, timeout=10)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.text, HTML_PARSER)
             trending_songs = []
             
             # Find chart entries
@@ -194,7 +197,7 @@ class GeniusScraper:
             response = self.session.get(hip_hop_url, timeout=10)
             response.raise_for_status()
             
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.text, HTML_PARSER)
             songs = []
             
             chart_items = soup.find_all('div', class_='ChartSongdesktop__Container', limit=50)
