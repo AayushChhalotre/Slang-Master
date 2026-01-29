@@ -1,6 +1,8 @@
 import './globals.css'
 import type { Metadata } from 'next'
 import { Analytics } from './components/Analytics'
+import { AuthProvider } from './context/AuthContext'
+import Navigation from './components/Navigation'
 
 export const metadata: Metadata = {
   title: 'Slang Master - Understand Hip-Hop Slang',
@@ -21,8 +23,11 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body>
-        <Analytics />
-        {children}
+        <AuthProvider>
+          <Navigation />
+          <Analytics />
+          {children}
+        </AuthProvider>
       </body>
     </html>
   )

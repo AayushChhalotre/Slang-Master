@@ -3,43 +3,72 @@ Backend API for Slang Master
 FastAPI-based REST API for slang search, song lookup, and content management
 """
 
-from fastapi import FastAPI, HTTPException, Query, Depends, Header
+from fastapi import FastAPI, HTTPException, Query, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from typing import List, Optional
 import logging
-from database import Database
-from content_filter import PG13ContentFilter
-import os
-import hashlib
-import secrets
 import sqlite3
 from datetime import datetime, timedelta
 
-logging.basicConfig(level=logging.INFO)
+from database import Database
+from content_filter import PG13ContentFilter
+from config import Config
+from security import SecurityManager, PasswordValidator, create_security_manager
+from middleware import (
+    LoggingMiddleware,
+    ErrorHandlingMiddleware,
+    RequestValidationMiddleware,
+    SecurityHeadersMiddleware,
+    setup_logging
+)
+from migrations.runner import run_all_migrations
+from caching import get_cache, invalidate_cache, CACHE_KEYS
+
+# Setup logging
+setup_logging(Config.LOG_LEVEL, Config.LOG_FORMAT)
 logger = logging.getLogger(__name__)
 
+# Create FastAPI app
 app = FastAPI(
-    title="Slang Master API",
-    description="PG-13 Hip-Hop Slang Learning Platform API",
-    version="1.0.0"
+    title=Config.API_TITLE,
+    description=Config.API_DESCRIPTION,
+    version=Config.API_VERSION,
+    debug=Config.DEBUG
 )
+
+# Add middleware (order matters)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(ErrorHandlingMiddleware)
+app.add_middleware(LoggingMiddleware)
+app.add_middleware(RequestValidationMiddleware)
 
 # CORS middleware for frontend access
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, specify actual origins
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=Config.CORS_ORIGINS,
+    allow_credentials=Config.CORS_ALLOW_CREDENTIALS,
+    allow_methods=Config.CORS_ALLOW_METHODS,
+    allow_headers=Config.CORS_ALLOW_HEADERS,
 )
 
+# Validate configuration
+if not Config.validate():
+    logger.warning("Configuration validation failed. Check environment variables.")
+
 # Database instance
-db = Database()
+db = Database(Config.get_database_path())
+
+# Run migrations on startup
+logger.info("Running database migrations...")
+run_all_migrations(db)
 
 # Content filter instance
 content_filter = PG13ContentFilter()
+
+# Security manager
+security_manager = create_security_manager(Config.SECRET_KEY, Config.ACCESS_TOKEN_EXPIRE_HOURS)
 
 # Security
 security = HTTPBearer(auto_error=False)
@@ -47,17 +76,20 @@ security = HTTPBearer(auto_error=False)
 # Constants
 AUTH_REQUIRED_MSG = "Authentication required"
 
-def hash_password(password: str) -> str:
-    """Simple password hashing (use bcrypt in production)"""
-    return hashlib.sha256(password.encode()).hexdigest()
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[int]:
-    """Verify user token (simplified - use JWT in production)"""
+    """Verify user token and return user ID"""
     if not credentials:
         return None
-    # In production, verify JWT token here
-    # For MVP, we'll use simple token validation
-    return None  # Placeholder
+    
+    try:
+        payload = security_manager.verify_token(credentials.credentials)
+        if payload:
+            return payload.get("user_id")
+    except Exception as e:
+        logger.warning(f"Token verification failed: {e}")
+    
+    return None
 
 
 @app.get("/")
@@ -122,10 +154,155 @@ async def get_slang_by_word(word: str):
 @app.get("/api/slang/categories")
 async def get_categories():
     """Get all available slang categories"""
+    cache = get_cache()
+    
+    # Try to get from cache
+    cached = cache.get(CACHE_KEYS['categories'])
+    if cached is not None:
+        return {"categories": cached}
+    
     cursor = db.conn.cursor()
     cursor.execute('SELECT DISTINCT category FROM slang_terms WHERE category IS NOT NULL ORDER BY category')
     categories = [row[0] for row in cursor.fetchall()]
+    
+    # Cache for 1 hour
+    cache.set(CACHE_KEYS['categories'], categories, ttl=3600)
+    
     return {"categories": categories}
+
+
+@app.get("/api/slang/advanced-search")
+async def advanced_search_slang(
+    q: str = Query(..., description="Search query"),
+    category: Optional[str] = Query(None, description="Filter by category"),
+    sort_by: str = Query("relevance", description="Sort by: relevance, alphabetical, trending"),
+    limit: int = Query(50, ge=1, le=100)
+):
+    """Advanced search with filters and sorting"""
+    try:
+        cursor = db.conn.cursor()
+        
+        query = """
+            SELECT st.*, COUNT(ss.id) as usage_count
+            FROM slang_terms st
+            LEFT JOIN song_slang ss ON st.id = ss.slang_term_id
+            WHERE (st.word LIKE ? OR st.definition LIKE ?)
+            AND st.is_pg13_approved = 1
+        """
+        params = [f'%{q}%', f'%{q}%']
+        
+        if category:
+            query += " AND st.category = ?"
+            params.append(category)
+        
+        query += " GROUP BY st.id"
+        
+        if sort_by == "alphabetical":
+            query += " ORDER BY st.word ASC"
+        elif sort_by == "trending":
+            query += " ORDER BY usage_count DESC"
+        else:  # relevance
+            query += " ORDER BY st.word ASC"
+        
+        query += f" LIMIT {limit}"
+        
+        cursor.execute(query, params)
+        results = [dict(row) for row in cursor.fetchall()]
+        
+        return {
+            "query": q,
+            "category": category,
+            "sort_by": sort_by,
+            "results": results,
+            "count": len(results)
+        }
+    except Exception as e:
+        logger.error(f"Error in advanced search: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/analytics/trending")
+async def get_trending_analytics(
+    days: int = Query(7, ge=1, le=90),
+    limit: int = Query(20, ge=1, le=100)
+):
+    """Get trending slang terms and analytics"""
+    try:
+        cache = get_cache()
+        cache_key = f"{CACHE_KEYS['trending_terms']}:{limit}"
+        
+        # Try to get from cache
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+        
+        cursor = db.conn.cursor()
+        
+        # Get most used slang terms
+        cursor.execute(f'''
+            SELECT st.*, COUNT(ss.id) as usage_count
+            FROM slang_terms st
+            LEFT JOIN song_slang ss ON st.id = ss.slang_term_id
+            GROUP BY st.id
+            ORDER BY usage_count DESC
+            LIMIT ?
+        ''', (limit,))
+        
+        trending_terms = [dict(row) for row in cursor.fetchall()]
+        
+        # Get trending songs
+        cursor.execute(f'''
+            SELECT * FROM songs
+            WHERE is_trending = 1
+            ORDER BY trending_position ASC
+            LIMIT ?
+        ''', (limit,))
+        
+        trending_songs = [dict(row) for row in cursor.fetchall()]
+        
+        result = {
+            "trending_terms": trending_terms,
+            "trending_songs": trending_songs,
+            "period_days": days
+        }
+        
+        # Cache for 30 minutes
+        cache.set(cache_key, result, ttl=1800)
+        
+        return result
+    except Exception as e:
+        logger.error(f"Error getting trending analytics: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/collections")
+async def get_user_collections(user_id: Optional[int] = Depends(verify_token)):
+    """Get user's saved collections"""
+    if not user_id:
+        return {"collections": []}
+    
+    try:
+        cursor = db.conn.cursor()
+        cursor.execute('''
+            SELECT DISTINCT 
+                'favorites' as name,
+                'Your favorite slang terms' as description,
+                COUNT(*) as count
+            FROM user_favorites
+            WHERE user_id = ? AND slang_term_id IS NOT NULL
+            GROUP BY user_id
+        ''', (user_id,))
+        
+        row = cursor.fetchone()
+        if row:
+            collections = [dict(row)]
+        else:
+            collections = []
+        
+        return {"collections": collections}
+    except Exception as e:
+        logger.error(f"Error getting collections: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/songs/trending")
@@ -263,17 +440,30 @@ async def link_song_slang(data: dict):
 
 # User Authentication Endpoints
 @app.post("/api/auth/register")
-async def register_user(data: dict):
+async def register_user(data: dict, request: Request):
     """Register a new user"""
     try:
         email = data.get('email')
         username = data.get('username')
         password = data.get('password')
         
+        # Validation
         if not email or not password:
             raise HTTPException(status_code=400, detail="Email and password are required")
         
-        password_hash = hash_password(password)
+        if not username:
+            raise HTTPException(status_code=400, detail="Username is required")
+        
+        # Validate password strength
+        is_valid, error_msg = PasswordValidator.validate(
+            password,
+            min_length=Config.MIN_PASSWORD_LENGTH
+        )
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=error_msg)
+        
+        # Hash password
+        password_hash = security_manager.hash_password(password)
         
         cursor = db.conn.cursor()
         try:
@@ -284,23 +474,30 @@ async def register_user(data: dict):
             db.conn.commit()
             user_id = cursor.lastrowid
             
+            # Log audit
+            cursor.execute('''
+                INSERT INTO audit_logs (user_id, action, resource_type, details, ip_address)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (user_id, "user_registered", "user", f"New user: {username}", request.client.host))
+            db.conn.commit()
+            
             return {
                 "success": True,
                 "user_id": user_id,
                 "message": "User registered successfully"
             }
         except sqlite3.IntegrityError:
-            raise HTTPException(status_code=400, detail="Email or username already exists")
+            raise HTTPException(status_code=409, detail="Email or username already exists")
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error registering user: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Error registering user")
 
 
 @app.post("/api/auth/login")
-async def login_user(data: dict):
-    """Login user and return token"""
+async def login_user(data: dict, request: Request):
+    """Login user and return JWT token"""
     try:
         email = data.get('email')
         password = data.get('password')
@@ -308,26 +505,49 @@ async def login_user(data: dict):
         if not email or not password:
             raise HTTPException(status_code=400, detail="Email and password are required")
         
-        password_hash = hash_password(password)
         cursor = db.conn.cursor()
         cursor.execute('''
-            SELECT id, username, is_premium, premium_expires_at
+            SELECT id, username, password_hash, is_premium, premium_expires_at
             FROM users
-            WHERE email = ? AND password_hash = ?
-        ''', (email, password_hash))
+            WHERE email = ?
+        ''', (email,))
         
         row = cursor.fetchone()
         if not row:
+            logger.warning(f"Login attempt with non-existent email: {email}")
             raise HTTPException(status_code=401, detail="Invalid credentials")
         
-        user_id, username, is_premium, premium_expires = row
+        user_id, username, password_hash, is_premium, premium_expires = row
         
-        # Generate simple token (use JWT in production)
-        token = secrets.token_urlsafe(32)
+        # Verify password
+        if not security_manager.verify_password(password, password_hash):
+            logger.warning(f"Failed login attempt for user: {email}")
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        
+        # Generate JWT token
+        token = security_manager.generate_token(user_id, email)
+        refresh_token = security_manager.generate_refresh_token()
+        expires_at = security_manager.get_token_expiry()
+        
+        # Store session
+        cursor.execute('''
+            INSERT INTO user_sessions (user_id, token, refresh_token, expires_at, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (user_id, token, refresh_token, expires_at, request.client.host, request.headers.get("user-agent")))
+        
+        # Log audit
+        cursor.execute('''
+            INSERT INTO audit_logs (user_id, action, resource_type, details, ip_address)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (user_id, "user_login", "user", f"Login successful", request.client.host))
+        db.conn.commit()
         
         return {
             "success": True,
-            "token": token,  # In production, use JWT
+            "access_token": token,
+            "refresh_token": refresh_token,
+            "token_type": "bearer",
+            "expires_in": Config.ACCESS_TOKEN_EXPIRE_HOURS * 3600,
             "user": {
                 "id": user_id,
                 "username": username,
@@ -340,7 +560,96 @@ async def login_user(data: dict):
         raise
     except Exception as e:
         logger.error(f"Error logging in: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Error during login")
+
+
+@app.post("/api/auth/refresh")
+async def refresh_token(data: dict, request: Request):
+    """Refresh expired access token using refresh token"""
+    try:
+        refresh_token = data.get('refresh_token')
+        
+        if not refresh_token:
+            raise HTTPException(status_code=400, detail="Refresh token is required")
+        
+        cursor = db.conn.cursor()
+        cursor.execute('''
+            SELECT user_id, expires_at FROM user_sessions
+            WHERE refresh_token = ?
+        ''', (refresh_token,))
+        
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Invalid refresh token")
+        
+        user_id, expires_at = row
+        
+        # Check if refresh token is still valid
+        if datetime.fromisoformat(expires_at) < datetime.now():
+            raise HTTPException(status_code=401, detail="Refresh token expired")
+        
+        # Get user info
+        cursor.execute('SELECT email FROM users WHERE id = ?', (user_id,))
+        user_row = cursor.fetchone()
+        
+        if not user_row:
+            raise HTTPException(status_code=404, detail="User not found")
+        
+        email = user_row[0]
+        
+        # Generate new access token
+        new_token = security_manager.generate_token(user_id, email)
+        new_expires = security_manager.get_token_expiry()
+        
+        # Update session
+        cursor.execute('''
+            UPDATE user_sessions
+            SET token = ?, expires_at = ?, last_activity_at = CURRENT_TIMESTAMP
+            WHERE refresh_token = ?
+        ''', (new_token, new_expires, refresh_token))
+        db.conn.commit()
+        
+        return {
+            "success": True,
+            "access_token": new_token,
+            "token_type": "bearer",
+            "expires_in": Config.ACCESS_TOKEN_EXPIRE_HOURS * 3600
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error refreshing token: {e}")
+        raise HTTPException(status_code=500, detail="Error refreshing token")
+
+
+@app.post("/api/auth/logout")
+async def logout_user(user_id: Optional[int] = Depends(verify_token), request: Request = None):
+    """Logout user and invalidate token"""
+    if not user_id:
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
+    
+    try:
+        cursor = db.conn.cursor()
+        
+        # Get the token from header
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+            
+            # Delete session
+            cursor.execute('DELETE FROM user_sessions WHERE token = ?', (token,))
+            
+            # Log audit
+            cursor.execute('''
+                INSERT INTO audit_logs (user_id, action, resource_type, details, ip_address)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (user_id, "user_logout", "user", "User logged out", request.client.host))
+            db.conn.commit()
+        
+        return {"success": True, "message": "Logged out successfully"}
+    except Exception as e:
+        logger.error(f"Error logging out: {e}")
+        raise HTTPException(status_code=500, detail="Error logging out")
 
 
 @app.get("/api/user/favorites")
@@ -480,7 +789,181 @@ async def get_premium_status(user_id: Optional[int] = Depends(verify_token)):
         return {"is_premium": False, "premium_expires_at": None}
 
 
+@app.post("/api/payments/create-checkout")
+async def create_checkout_session(data: dict, user_id: Optional[int] = Depends(verify_token)):
+    """Create a Stripe checkout session for premium subscription"""
+    if not user_id:
+        raise HTTPException(status_code=401, detail=AUTH_REQUIRED_MSG)
+    
+    try:
+        tier = data.get('tier', 'pro')  # 'pro' or 'premium'
+        
+        # Define pricing for each tier
+        pricing = {
+            'pro': {
+                'price': 999,  # $9.99 in cents
+                'name': 'Slang Master Pro',
+                'duration_months': 1
+            },
+            'premium': {
+                'price': 2499,  # $24.99 in cents
+                'name': 'Slang Master Premium',
+                'duration_months': 1
+            }
+        }
+        
+        if tier not in pricing:
+            raise HTTPException(status_code=400, detail="Invalid tier")
+        
+        tier_info = pricing[tier]
+        
+        # Get user email
+        cursor = db.conn.cursor()
+        cursor.execute('SELECT email FROM users WHERE id = ?', (user_id,))
+        user_row = cursor.fetchone()
+        if not user_row:
+            raise HTTPException(status_code=404, detail="User not found")
+        
+        user_email = user_row[0]
+        
+        # Create Stripe session (placeholder - requires STRIPE_SECRET_KEY env var)
+        stripe_key = os.getenv('STRIPE_SECRET_KEY')
+        if not stripe_key:
+            logger.warning("STRIPE_SECRET_KEY not configured")
+            # For demo, return a mock response
+            return {
+                "success": True,
+                "checkout_url": f"/checkout?tier={tier}&user={user_id}",
+                "message": "Stripe not configured - demo mode"
+            }
+        
+        import stripe as stripe_lib
+        stripe_lib.api_key = stripe_key
+        
+        try:
+            session = stripe_lib.checkout.Session.create(
+                payment_method_types=['card'],
+                line_items=[{
+                    'price_data': {
+                        'currency': 'usd',
+                        'product_data': {
+                            'name': tier_info['name'],
+                            'description': f"Monthly subscription for {tier_info['name']}"
+                        },
+                        'unit_amount': tier_info['price'],
+                        'recurring': {
+                            'interval': 'month',
+                            'interval_count': 1
+                        }
+                    },
+                    'quantity': 1
+                }],
+                mode='subscription',
+                customer_email=user_email,
+                client_reference_id=str(user_id),
+                metadata={
+                    'user_id': user_id,
+                    'tier': tier
+                },
+                success_url=f"{os.getenv('FRONTEND_URL', 'http://localhost:3000')}/payment-success?session_id={{CHECKOUT_SESSION_ID}}",
+                cancel_url=f"{os.getenv('FRONTEND_URL', 'http://localhost:3000')}/pricing"
+            )
+            
+            return {
+                "success": True,
+                "checkout_url": session.url,
+                "session_id": session.id
+            }
+        except Exception as stripe_error:
+            logger.error(f"Stripe error: {stripe_error}")
+            raise HTTPException(status_code=500, detail="Payment processing error")
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error creating checkout session: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/payments/webhook")
+async def handle_stripe_webhook(request: Request):
+    """Handle Stripe webhook events for payment confirmation"""
+    try:
+        webhook_secret = os.getenv('STRIPE_WEBHOOK_SECRET')
+        if not webhook_secret:
+            logger.warning("STRIPE_WEBHOOK_SECRET not configured")
+            return {"received": True}
+        
+        payload = await request.body()
+        sig_header = request.headers.get('stripe-signature')
+        
+        import stripe as stripe_lib
+        
+        try:
+            event = stripe_lib.Webhook.construct_event(
+                payload, sig_header, webhook_secret
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid payload")
+        except stripe_lib.error.SignatureVerificationError:
+            raise HTTPException(status_code=400, detail="Invalid signature")
+        
+        # Handle different event types
+        if event['type'] == 'checkout.session.completed':
+            session = event['data']['object']
+            user_id = int(session.get('client_reference_id', 0))
+            tier = session.get('metadata', {}).get('tier', 'pro')
+            
+            if user_id:
+                # Update user premium status
+                duration_months = 1
+                expires_at = datetime.now() + timedelta(days=duration_months * 30)
+                
+                cursor = db.conn.cursor()
+                cursor.execute('''
+                    UPDATE users
+                    SET is_premium = 1, premium_expires_at = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                ''', (expires_at, user_id))
+                db.conn.commit()
+                
+                logger.info(f"Premium subscription activated for user {user_id}")
+        
+        elif event['type'] == 'customer.subscription.deleted':
+            # Handle subscription cancellation
+            pass
+        
+        return {"received": True}
+        
+    except Exception as e:
+        logger.error(f"Webhook error: {e}")
+        return {"received": True}  # Return 200 anyway for Stripe
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Handle startup events"""
+    logger.info("Starting Slang Master API...")
+    logger.info(f"Environment: {Config.ENV}")
+    logger.info(f"Debug mode: {Config.DEBUG}")
+    logger.info(f"Configuration: {Config.to_dict()}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Handle shutdown events"""
+    logger.info("Shutting down Slang Master API...")
+    db.close()
+
+
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.getenv("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    
+    logger.info(f"Starting server on {Config.HOST}:{Config.PORT}")
+    
+    uvicorn.run(
+        app,
+        host=Config.HOST,
+        port=Config.PORT,
+        log_level=Config.LOG_LEVEL.lower()
+    )

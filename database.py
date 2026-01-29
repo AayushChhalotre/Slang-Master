@@ -28,6 +28,15 @@ class Database:
         
         cursor = self.conn.cursor()
         
+        # Migrations table (for tracking applied migrations)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS migrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
         # Slang terms table
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS slang_terms (
@@ -260,6 +269,48 @@ class Database:
         ''', (limit,))
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
+    
+    def apply_migration(self, migration_name: str, sql_statements: List[str]) -> bool:
+        """
+        Apply a migration to the database
+        
+        Args:
+            migration_name: Name of the migration
+            sql_statements: List of SQL statements to execute
+            
+        Returns:
+            True if migration was applied successfully
+        """
+        try:
+            cursor = self.conn.cursor()
+            
+            # Check if migration already applied
+            cursor.execute('SELECT id FROM migrations WHERE name = ?', (migration_name,))
+            if cursor.fetchone():
+                logger.info(f"Migration '{migration_name}' already applied")
+                return True
+            
+            # Execute migration statements
+            for statement in sql_statements:
+                cursor.execute(statement)
+            
+            # Record migration
+            cursor.execute('INSERT INTO migrations (name) VALUES (?)', (migration_name,))
+            self.conn.commit()
+            
+            logger.info(f"Migration '{migration_name}' applied successfully")
+            return True
+        except Exception as e:
+            logger.error(f"Error applying migration '{migration_name}': {e}")
+            self.conn.rollback()
+            return False
+    
+    def get_applied_migrations(self) -> List[str]:
+        """Get list of applied migrations"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT name FROM migrations ORDER BY applied_at')
+        rows = cursor.fetchall()
+        return [row[0] for row in rows]
     
     def close(self):
         """Close database connection"""
